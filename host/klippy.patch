@@ -1,0 +1,69 @@
+--- a/klippy/extras/ldc1612.py
++++ b/klippy/extras/ldc1612.py
+@@ -87,4 +87,5 @@
+         self.mcu = mcu = self.i2c.get_mcu()
+         self._sensor_errors = {}
++        self._strict_samples = False
+         self.oid = oid = mcu.create_oid()
+         self.query_ldc1612_cmd = None
+@@ -133,4 +134,5 @@
+             % (self.oid, trigger_analog_oid), is_init=True)
+     def _build_config(self):
++        self._strict_samples = 'PROBE_TRIAL_SECONDS' in self.mcu.get_constants()
+         cmdqueue = self.i2c.get_command_queue()
+         self.query_ldc1612_cmd = self.mcu.lookup_command(
+@@ -188,4 +190,6 @@
+                 if error_bits & 0x1:
+                     log_once("Amplitude Low/High warning")
++                if self._strict_samples:
++                    continue
+             samples[count] = (round(ptime, 6), round(freq_conv * mv, 3), 999.9)
+             count += 1
+@@ -212,7 +216,12 @@
+         self.set_reg(REG_SETTLECOUNT0, int(SETTLETIME*self.clock_freq/16. + .5))
+         self.set_reg(REG_CLOCK_DIVIDERS0, (self.sensor_div << 12) | 1)
+-        self.set_reg(REG_ERROR_CONFIG, (0x1f << 11) | 1)
++        # The trial also checks all six latched STATUS error bits.
++        err_cfg = 0xf8fd if self._strict_samples else 0xf801
++        self.set_reg(REG_ERROR_CONFIG, err_cfg)
+         self.set_reg(REG_MUX_CONFIG, 0x0208 | DEGLITCH)
+-        self.set_reg(REG_CONFIG, 0x001 | (1<<12) | (1<<10) | (1<<9))
++        cfg = 0x001 | (1<<12) | (1<<10) | (1<<9)
++        if self._strict_samples:
++            cfg |= 1<<7 # INTB_DIS: poll STATUS without driving INTB
++        self.set_reg(REG_CONFIG, cfg)
+         self.set_reg(REG_DRIVE_CURRENT0, self.dccal.get_drive_current() << 11)
+         # Start bulk reading
+@@ -231,4 +240,8 @@
+         samples = self.ffreader.pull_samples()
+         self._convert_samples(samples)
++        if self._strict_samples and (self.last_error_count
++                                     or self.ffreader.get_last_overflows()):
++            raise self.printer.command_error(
++                "Invalid LDC1612 trial data or overflow")
+         if not samples:
+             return {}
+--- a/klippy/mcu.py
++++ b/klippy/mcu.py
+@@ -211,6 +211,11 @@
+             "trsync_state oid=%c can_trigger=%c trigger_reason=%c clock=%u",
+             oid=self._oid, cq=self._cmd_queue)
+-        self._stepper_stop_cmd = mcu.lookup_command(
+-            "stepper_stop_on_trigger oid=%c trsync_oid=%c", cq=self._cmd_queue)
++        # The timed probe fixture has no stepper commands. Only accept its
++        # dictionary for offline configuration checks without local steppers.
++        if (not mcu.is_fileoutput() or self._steppers
++            or 'PROBE_TRIAL_SECONDS' not in mcu.get_constants()):
++            self._stepper_stop_cmd = mcu.lookup_command(
++                "stepper_stop_on_trigger oid=%c trsync_oid=%c",
++                cq=self._cmd_queue)
+         # Create trdispatch_mcu object
+         set_timeout_tag = mcu.lookup_command(
+@@ -882,4 +887,7 @@
+         else:
+             self._attach()
++            if 'PROBE_TRIAL_SECONDS' in self._mcu.get_constants():
++                raise error("MCU '%s' uses temporary probe test firmware"
++                            % (self._name,))
+         logging.info(self.log_info())
+         # Setup shutdown handling
